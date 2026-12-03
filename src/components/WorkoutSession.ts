@@ -1,6 +1,7 @@
 import type {
   ActiveSession,
   Exercise,
+  Workout,
   WorkoutSet,
   SetType,
   WorkoutHistory,
@@ -10,8 +11,7 @@ import {
   saveActiveSession,
   clearActiveSession,
   getWorkoutById,
-  saveWorkout,
-  saveWorkoutHistory,
+  completeWorkoutSession,
   recordCustomExercise,
   getLastPerformanceForExercise,
   searchCustomExercises,
@@ -59,8 +59,19 @@ export class WorkoutSessionView {
         const template = await getWorkoutById(workoutId);
         if (template) {
           title = template.title;
-          // Deep clone exercises
-          exercises = JSON.parse(JSON.stringify(template.exercises));
+          // Deep clone exercises and reset transient session fields
+          exercises = (JSON.parse(JSON.stringify(template.exercises)) as Exercise[]).map(
+            (ex, idx) => ({
+              ...ex,
+              order_index: idx,
+              previous_performance: null,
+              sets: ex.sets.map((s, sIdx) => ({
+                ...s,
+                set_number: sIdx + 1,
+                is_completed: false,
+              })),
+            })
+          );
         }
       }
 
@@ -1362,7 +1373,7 @@ export class WorkoutSessionView {
             ? `
           <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer; margin: 16px 0; font-size: 0.9rem; color: var(--text-primary); user-select: none;">
             <input type="checkbox" id="chk-update-template" checked style="width: 18px; height: 18px; margin-top: 2px; accent-color: var(--accent-primary);" />
-            <span>Update base workout template with new weights for next time</span>
+            <span>Update base workout template (weights, sets, and added exercises) for next time</span>
           </label>
         `
             : ''
@@ -1418,14 +1429,115 @@ export class WorkoutSessionView {
       }
     });
 
-    const confirmBtn = overlay.querySelector('#btn-confirm-finish');
+    const confirmBtn = overlay.querySelector('#btn-confirm-finish') as HTMLButtonElement | null;
+    const cancelBtnEl = cancelBtn as HTMLButtonElement | null;
+    const discardBtnEl = discardBtn as HTMLButtonElement | null;
+    const exportBtnEl = exportBtn as HTMLButtonElement | null;
+
     confirmBtn?.addEventListener('click', async () => {
       const updateTemplateChk = overlay.querySelector('#chk-update-template') as HTMLInputElement | null;
       const shouldUpdateTemplate = updateTemplateChk?.checked ?? false;
 
-      await this.persistAndCompleteWorkout(shouldUpdateTemplate, totalVolumeKg, totalReps);
-      overlay.remove();
+      confirmBtn.disabled = true;
+      if (cancelBtnEl) cancelBtnEl.disabled = true;
+      if (discardBtnEl) discardBtnEl.disabled = true;
+      if (exportBtnEl) exportBtnEl.disabled = true;
+
+      try {
+        await this.persistAndCompleteWorkout(shouldUpdateTemplate, totalVolumeKg, totalReps);
+        overlay.remove();
+      } catch (err) {
+        console.error('[Session] Could not complete workout:', err);
+        showToast('Could not finish workout. Your session is still active; please try again.', 'error');
+        confirmBtn.disabled = false;
+        if (cancelBtnEl) cancelBtnEl.disabled = false;
+        if (discardBtnEl) discardBtnEl.disabled = false;
+        if (exportBtnEl) exportBtnEl.disabled = false;
+      }
     });
+  }
+
+  private toTemplateSet(sSet: WorkoutSet, sIdx: number): WorkoutSet {
+    const weight = Number.isFinite(sSet.actual_weight)
+      ? sSet.actual_weight
+      : sSet.target_weight;
+    const reps =
+      Number.isFinite(sSet.actual_reps) && sSet.actual_reps > 0
+        ? sSet.actual_reps
+        : sSet.target_reps;
+
+    return {
+      id: sSet.id,
+      set_number: sIdx + 1,
+      type: sSet.type,
+      target_weight: weight,
+      actual_weight: weight,
+      target_reps: reps,
+      actual_reps: reps,
+      is_completed: false,
+      custom_rest_sec: sSet.custom_rest_sec ?? null,
+    };
+  }
+
+  private toTemplateExercise(sessionEx: Exercise, orderIndex: number): Exercise {
+    return {
+      id: sessionEx.id,
+      name: sessionEx.name,
+      order_index: orderIndex,
+      default_rest_sec: sessionEx.default_rest_sec || 90,
+      notes: sessionEx.notes ?? '',
+      previous_performance: null,
+      sets: sessionEx.sets.map((s, sIdx) => this.toTemplateSet(s, sIdx)),
+    };
+  }
+
+  private buildUpdatedTemplate(template: Workout): Workout {
+    const matchedTemplateIds = new Set<string>();
+    const nextExercises: Exercise[] = [];
+
+    // Reserve exact ID matches first so name-fallback cannot collide with renamed exercises
+    for (const sessionEx of this.session.exercises) {
+      const byId = template.exercises.find(
+        (e) => !matchedTemplateIds.has(e.id) && e.id === sessionEx.id
+      );
+      if (byId) {
+        matchedTemplateIds.add(byId.id);
+      }
+    }
+
+    for (const sessionEx of this.session.exercises) {
+      let tmplEx = template.exercises.find((e) => e.id === sessionEx.id);
+      if (!tmplEx) {
+        tmplEx = template.exercises.find(
+          (e) =>
+            !matchedTemplateIds.has(e.id) &&
+            e.name.toLowerCase() === sessionEx.name.toLowerCase()
+        );
+        if (tmplEx) {
+          matchedTemplateIds.add(tmplEx.id);
+        }
+      }
+
+      const normalized = this.toTemplateExercise(sessionEx, nextExercises.length);
+      if (tmplEx) {
+        normalized.id = tmplEx.id;
+      }
+      nextExercises.push(normalized);
+    }
+
+    for (const remainingEx of template.exercises) {
+      if (!matchedTemplateIds.has(remainingEx.id)) {
+        nextExercises.push({
+          ...remainingEx,
+          order_index: nextExercises.length,
+        });
+      }
+    }
+
+    return {
+      ...template,
+      exercises: nextExercises,
+    };
   }
 
   private async persistAndCompleteWorkout(
@@ -1435,30 +1547,16 @@ export class WorkoutSessionView {
   ): Promise<void> {
     const finishedAt = Date.now();
 
-    // 1. Update base template if requested
+    // 1. Prepare updated base template if requested
+    let updatedTemplate: Workout | undefined;
     if (updateTemplate && this.session.workout_id) {
       const template = await getWorkoutById(this.session.workout_id);
       if (template) {
-        for (const sessionEx of this.session.exercises) {
-          const tmplEx =
-            template.exercises.find((e) => e.id === sessionEx.id) ||
-            template.exercises.find((e) => e.name.toLowerCase() === sessionEx.name.toLowerCase());
-          if (tmplEx) {
-            tmplEx.name = sessionEx.name;
-            if (sessionEx.default_rest_sec) tmplEx.default_rest_sec = sessionEx.default_rest_sec;
-            sessionEx.sets.forEach((sSet, sIdx) => {
-              if (tmplEx.sets[sIdx]) {
-                if (sSet.actual_weight) tmplEx.sets[sIdx].target_weight = sSet.actual_weight;
-                if (sSet.actual_reps) tmplEx.sets[sIdx].target_reps = sSet.actual_reps;
-              }
-            });
-          }
-        }
-        await saveWorkout(template);
+        updatedTemplate = this.buildUpdatedTemplate(template);
       }
     }
 
-    // 2. Save into workout_history
+    // 2. Prepare workout_history record
     const historyRecord: WorkoutHistory = {
       id: generateUUID(),
       workout_id: this.session.workout_id,
@@ -1467,12 +1565,14 @@ export class WorkoutSessionView {
       finished_at: finishedAt,
       total_volume_kg: totalVolumeKg,
       total_reps: totalReps,
-      snapshot: this.session.exercises,
+      snapshot: JSON.parse(JSON.stringify(this.session.exercises)) as Exercise[],
     };
-    await saveWorkoutHistory(historyRecord);
 
-    // 3. Clean up active session
-    await clearActiveSession();
+    // 3. Atomically persist template (if updated), history, and clear active session
+    await completeWorkoutSession({
+      history: historyRecord,
+      updatedTemplate,
+    });
 
     // 4. Release resources
     this.dispose();

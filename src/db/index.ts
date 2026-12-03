@@ -180,6 +180,32 @@ export async function saveWorkoutHistory(history: WorkoutHistory): Promise<void>
   await db.put('workout_history', history);
 }
 
+/**
+ * Atomically saves workout history, optionally updates the source workout template,
+ * and clears the active session recovery record in one transaction.
+ */
+export async function completeWorkoutSession(params: {
+  history: WorkoutHistory;
+  updatedTemplate?: Workout;
+}): Promise<void> {
+  const db = await getDB();
+  const stores: ('workouts' | 'workout_history' | 'active_session')[] = params.updatedTemplate
+    ? ['workouts', 'workout_history', 'active_session']
+    : ['workout_history', 'active_session'];
+
+  const tx = db.transaction(stores, 'readwrite');
+  if (params.updatedTemplate) {
+    const templateToSave: Workout = {
+      ...params.updatedTemplate,
+      updated_at: Date.now(),
+    };
+    await tx.objectStore('workouts').put(templateToSave);
+  }
+  await tx.objectStore('workout_history').put(params.history);
+  await tx.objectStore('active_session').delete('active');
+  await tx.done;
+}
+
 export async function deleteWorkoutHistory(id: string): Promise<void> {
   const db = await getDB();
   await db.delete('workout_history', id);
